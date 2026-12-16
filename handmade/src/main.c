@@ -27,7 +27,7 @@ static void uart_puthex(uint8_t val) {
 }
 
 #define TIMER0_MODE_HALF_MS     0x04U
-static void sleep(uint16_t milliseconds) {
+static void timer_start(uint16_t milliseconds) {
   REG_TIMER0_CSR = TIMER_CSR_CLEAR;
   REG_TIMER0_CSR = TIMER_CSR_EXPIRED;
   REG_TIMER0_DIV = (REG_TIMER0_DIV & 0xF8) | TIMER0_MODE_HALF_MS;
@@ -35,6 +35,9 @@ static void sleep(uint16_t milliseconds) {
   REG_TIMER0_THRESHOLD_HI = threshold >> 8;
   REG_TIMER0_THRESHOLD_LO = threshold & 0xFF;
   REG_TIMER0_CSR = TIMER_CSR_ENABLE;
+}
+static void sleep(uint16_t milliseconds) {
+  timer_start(milliseconds);
   while (!(REG_TIMER0_CSR & TIMER_CSR_EXPIRED));
 }
 
@@ -43,7 +46,49 @@ static uint8_t is_usb2;
 /* Streaming PCIe state — configured via 0xF0 control message */
 static uint32_t dma_dwords;    /* total dwords remaining for streaming transfer */
 
+static void sram_arm(uint8_t bulk_in, uint16_t sectors, uint8_t slot_sel, uint8_t num_slots) {
+  /* DMA_INIT sequence for SRAM DMA */
+  REG_NVME_DOORBELL       = 0x0;
+  REG_NVME_SECTOR_SIZE_HI = 0x02;
+  REG_NVME_SECTOR_SIZE_LO = 0x00;
+  REG_NVME_SLOT_START = NVME_SLOT_ENABLE | slot_sel;
+  REG_NVME_SLOT_END   = num_slots + slot_sel;
+  REG_NVME_SECTOR_COUNT_HI = (uint8_t)(sectors >> 8);
+  REG_NVME_SECTOR_COUNT_LO = (uint8_t)(sectors & 0xFF);
+  REG_NVME_CTRL_STATUS = NVME_CTRL_DMA_START | (bulk_in ? 0 : NVME_CTRL_WRITE_DIR);
+  REG_NVME_CMD_PARAM   = slot_sel;
+}
+
+static void reset_sram_dma(uint8_t force) {
+  /* USB reset leaves the C4xx DMA active; cycle its buffer and bridge. */
+  if (force || REG_NVME_CMD_STATUS_50 != 0) {
+    REG_NVME_DOORBELL |= NVME_DOORBELL_BIT0;
+    REG_USB_MSC_CFG |= USB_MSC_CFG_ENABLE;
+    REG_NVME_DOORBELL |= NVME_DOORBELL_BIT3;
+    REG_NVME_DOORBELL &= (uint8_t)~NVME_DOORBELL_BIT0;
+    REG_USB_MSC_CFG &= (uint8_t)~USB_MSC_CFG_ENABLE;
+    REG_NVME_DOORBELL &= (uint8_t)~NVME_DOORBELL_BIT3;
+    REG_PCIE_TUNNEL_CFG |= PCIE_TLP_CTRL_DMA_RESET;
+    REG_PCIE_TUNNEL_CFG &= (uint8_t)~PCIE_TLP_CTRL_DMA_RESET;
+  }
+}
+
+/* Tagged replies own both endpoints. Plain F7 may share a pending F2 IN. */
+static __xdata uint8_t dispatch_bulk;
+static void pipe_cancel(void) {
+  reset_sram_dma(1);
+  if (dispatch_bulk) {
+    REG_USB_EP_CFG2 = USB_EP_CFG2_CLEAR_IN;
+    dispatch_bulk = 0;
+  }
+  REG_USB_EP_CFG2 = USB_EP_CFG2_CLEAR_OUT;
+}
+
+#define PIPE_DMA XDATA_REG8V(0xC450)
+#define PIPE_FENCE XDATA_REG8V(0xA800)
 #include "pcie_pio.h"
+#include "sram_stream.h"
+
 #include "pcie_tuning.h"
 #include "i2c.h"
 
@@ -197,6 +242,12 @@ static void handle_usb_control(void) {
     wValL = REG_USB_SETUP_WVAL_L; wValH = REG_USB_SETUP_WVAL_H;
     wLen = ((uint16_t)REG_USB_SETUP_WLEN_H << 8) | REG_USB_SETUP_WLEN_L;
 
+    /* INT0 services control before bulk if both are pending. */
+    if (pipe_state == PIPE_REPLY && (REG_USB_EP_CFG1 & USB_EP_CFG1_BULK_IN_COMPLETE)) {
+      REG_USB_EP_CFG1 = USB_EP_CFG1_BULK_IN_COMPLETE;
+      dispatch_retire();
+    }
+
     if (!(bmReq & USB_SETUP_TYPE_VENDOR)) {
       uart_puts("[C ");
       uart_puthex(bmReq);
@@ -207,6 +258,43 @@ static void handle_usb_control(void) {
       uart_puts("]\n");
     }
 
+    if (bmReq == 0xc0 && bReq == 0xF7 && REG_USB_SETUP_WIDX_H == 0x53 &&
+        (REG_USB_SETUP_WIDX_L == 0x52 || REG_USB_SETUP_WIDX_L == 0x53) && wLen == 4) {
+      DESC_BUF[0] = 0x53; DESC_BUF[1] = 1; DESC_BUF[2] = wValH;
+      DESC_BUF[3] = (is_usb2 || dma_dwords) ? PIPE_INVALID : list_command(wValL, wValH);
+      usb_send_data(4);
+      return;
+    }
+    if (bmReq == 0xc0 && bReq == 0xF6 && REG_USB_SETUP_WIDX_H == 0x53 &&
+        REG_USB_SETUP_WIDX_L == 0x52 && wLen == 40 && !wValH && !wValL) {
+      pipe_snapshot();
+      usb_send_data(40);
+      return;
+    }
+    if (bmReq == (USB_SETUP_DIR_DEV_TO_HOST | USB_SETUP_TYPE_VENDOR) &&
+        bReq == 0xF5 && REG_USB_SETUP_WIDX_L == 0x52 && wLen == 6) {
+      DESC_BUF[0] = 0x53; DESC_BUF[1] = 2; DESC_BUF[2] = wValH;
+      DESC_BUF[3] = (is_usb2 || dma_dwords || list_live || !pipe_layout(wValL)) ? PIPE_INVALID : dispatch_command(wValL, wValH);
+      DESC_BUF[4] = dispatch_sent; DESC_BUF[5] = dispatch_done;
+      usb_send_data(6);
+      return;
+    }
+    if (bmReq == (USB_SETUP_DIR_DEV_TO_HOST | USB_SETUP_TYPE_VENDOR) &&
+        bReq == 0xF4 && REG_USB_SETUP_WIDX_L == 0x52 && wLen == 4) {
+      DESC_BUF[0] = 0x53;
+      DESC_BUF[1] = 1;
+      DESC_BUF[2] = wValH;
+      DESC_BUF[3] = (is_usb2 || dma_dwords || list_live || !pipe_layout(wValL)) ? PIPE_INVALID : pipe_command(wValL, wValH);
+      usb_send_data(4);
+      return;
+    }
+    if (pipe_state != PIPE_IDLE) {
+      if (bmReq & USB_SETUP_TYPE_VENDOR) { usb_send_zlp(); return; }
+      if (bReq == USB_REQ_SET_CONFIGURATION || bReq == USB_REQ_SET_INTERFACE ||
+          bReq == USB_REQ_CLEAR_FEATURE) {
+        pipe_reset();
+      }
+    }
     if (bmReq == USB_SETUP_DIR_HOST_TO_DEV && bReq == USB_REQ_SET_ADDRESS) {
       usb_handle_set_address(wValL);
       uart_puts("[A]\n");
@@ -235,17 +323,7 @@ static void handle_usb_control(void) {
       dma_dwords = 0;
       usb_send_zlp();
     } else if (bmReq == USB_SETUP_DIR_HOST_TO_DEV && bReq == USB_REQ_SET_CONFIGURATION) {
-      /* USB reset leaves the C4xx DMA active; cycle its buffer and bridge. */
-      if (REG_NVME_CMD_STATUS_50 != 0) {
-        REG_NVME_DOORBELL |= NVME_DOORBELL_BIT0;
-        REG_USB_MSC_CFG |= USB_MSC_CFG_ENABLE;
-        REG_NVME_DOORBELL |= NVME_DOORBELL_BIT3;
-        REG_NVME_DOORBELL &= (uint8_t)~NVME_DOORBELL_BIT0;
-        REG_USB_MSC_CFG &= (uint8_t)~USB_MSC_CFG_ENABLE;
-        REG_NVME_DOORBELL &= (uint8_t)~NVME_DOORBELL_BIT3;
-        REG_PCIE_TUNNEL_CFG |= PCIE_TLP_CTRL_DMA_RESET;
-        REG_PCIE_TUNNEL_CFG &= (uint8_t)~PCIE_TLP_CTRL_DMA_RESET;
-      }
+      reset_sram_dma(0);
       // enable USB bulk mode (bypass MSC)
       REG_USB_MSC_CFG = 0x00;
       // clearn bulk endpoints
@@ -299,16 +377,7 @@ static void handle_usb_control(void) {
       uint8_t slot_sel = REG_USB_SETUP_WIDX_L;
       uint8_t num_slots = REG_USB_SETUP_WIDX_H;
       if (num_slots == 0) num_slots = 1;
-      /* DMA_INIT sequence for SRAM DMA */
-      REG_NVME_DOORBELL       = 0x0;
-      REG_NVME_SECTOR_SIZE_HI = 0x02;
-      REG_NVME_SECTOR_SIZE_LO = 0x00;
-      REG_NVME_SLOT_START = NVME_SLOT_ENABLE | slot_sel;
-      REG_NVME_SLOT_END   = num_slots + slot_sel;
-      REG_NVME_SECTOR_COUNT_HI = (uint8_t)(sectors >> 8);
-      REG_NVME_SECTOR_COUNT_LO = (uint8_t)(sectors & 0xFF);
-      REG_NVME_CTRL_STATUS = NVME_CTRL_DMA_START | (bulk_in ? 0 : NVME_CTRL_WRITE_DIR);
-      REG_NVME_CMD_PARAM   = slot_sel;
+      sram_arm(bulk_in, sectors, slot_sel, num_slots);
       usb_send_zlp();
     } else if (bmReq == (USB_SETUP_DIR_HOST_TO_DEV | USB_SETUP_TYPE_VENDOR) && bReq == 0xF3) {
       /* 0xF3: PCIe power control.
@@ -367,7 +436,8 @@ static void handle_usb_control(void) {
   } else if (phase & USB_CTRL_PHASE_DATA_IN || phase & USB_CTRL_PHASE_STAT_IN) {
     // USB_CTRL_PHASE_DATA_IN on USB 2.0, USB_CTRL_PHASE_STAT_IN on USB 3.0
     if (phase & USB_CTRL_PHASE_STAT_IN) REG_USB_DMA_TRIGGER = USB_DMA_STATUS_COMPLETE;
-    if (REG_USB_SETUP_BMREQ == (USB_SETUP_DIR_HOST_TO_DEV | USB_SETUP_TYPE_VENDOR) &&
+    if (pipe_state == PIPE_IDLE &&
+        REG_USB_SETUP_BMREQ == (USB_SETUP_DIR_HOST_TO_DEV | USB_SETUP_TYPE_VENDOR) &&
         REG_USB_SETUP_BREQ == 0xF0) {
       /* 0xF0 DATA_OUT: 12 bytes at DESC_BUF (0x9E00).
        *   [0-3]  address low (LE), [4-7] address high (LE), [8-11] value (LE)
@@ -438,10 +508,17 @@ void handle_usb_bulk_data(void) {
   bulk_cfg1 = REG_USB_EP_CFG1;
   bulk_cfg2 = REG_USB_EP_CFG2;
   REG_USB_EP_CFG1 = bulk_cfg1 & 0x0F;
+  if (pipe_state == PIPE_REPLY) {
+    if (bulk_cfg1 & USB_EP_CFG1_BULK_IN_COMPLETE) dispatch_retire();
+    return;
+  }
   /*uart_puts("[BULK ");
   uart_puthex(bulk_cfg1); uart_puts(" "); uart_puthex(bulk_cfg2);
   uart_puts("]\n");*/
   if (bulk_cfg1 & USB_EP_CFG1_BULK_OUT_COMPLETE) {
+    if (pipe_state == PIPE_LIST) { list_packet(); return; }
+    if (pipe_state == PIPE_PACKET) { dispatch_packet(); return; }
+    if (pipe_state != PIPE_IDLE) return;
     uint16_t dword_count = (((uint16_t)REG_USB_BULK_OUT_BC_H << 8) | REG_USB_BULK_OUT_BC_L) >> 2;
     if (dma_dwords >= dword_count) {
       pcie_write_chunk((__xdata uint8_t *)0x7000, dword_count);
@@ -464,6 +541,7 @@ void int0_isr(void) __interrupt(0) {
 
     if (periph_status & USB_PERIPH_BUS_RESET) {
       uint8_t link_event = REG_USB_PHY_CTRL_91D1;
+      if (pipe_state != PIPE_IDLE) pipe_reset();
       REG_USB_PHY_CTRL_91D1 = link_event;
       uart_puts("[RST ");
       uart_puthex(link_event);
@@ -554,6 +632,7 @@ void main(void) {
   // Bring USB up. force_usb2=0: try SS first, fall back via LINK_EVENT.
   usb_init_controller(0);
 
+  pipe_init();
   // enable interrupts
   IE = IE_EA | IE_EX0 | IE_EX1 | IE_ET0;
 
@@ -561,7 +640,9 @@ void main(void) {
   ina231_init();
 
   while (1) {
-    // DO NOT PUT ANYTHING HERE, EVERYTHING SHOULD BE HANDLED IN INTERRUPTS
+    if (PIPE_ACTIVE()) {
+      __critical { pipe_tick(); }
+    }
   }
 }
 
